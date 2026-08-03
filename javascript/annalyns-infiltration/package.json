@@ -1,0 +1,36 @@
+{
+  "name": "@exercism/javascript-annalyns-infiltration",
+  "description": "Exercism concept exercise on booleans",
+  "author": "Ovidiu Miu",
+  "contributors": [
+    "Derk-Jan Karrenbeld <derk-jan+git@karrenbeld.info> (https://derk-jan.com)"
+  ],
+  "private": true,
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/exercism/javascript",
+    "directory": "exercises/concept/annalyns-infiltration"
+  },
+  "devDependencies": {
+    "@exercism/babel-preset-javascript": "^0.5.1",
+    "@exercism/eslint-config-javascript": "^0.8.1",
+    "@jest/globals": "^30.4.1",
+    "@types/node": "^24.13.3",
+    "@types/shelljs": "^0.8.17",
+    "babel-jest": "^30.4.1",
+    "core-js": "~3.46.0",
+    "diff": "^8.0.4",
+    "eslint": "^9.39.5",
+    "expect": "^29.7.0",
+    "globals": "^16.5.0",
+    "jest": "^30.4.2"
+  },
+  "scripts": {
+    "lint": "corepack pnpm eslint .",
+    "test": "corepack pnpm jest",
+    "watch": "corepack pnpm jest --watch",
+    "format": "corepack pnpm prettier -w ."
+  },
+  "packageManager": "pnpm@9.15.2"
+}

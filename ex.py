@@ -14,20 +14,27 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import readline
 import shlex
 import shutil
 import subprocess
 import sys
 import time
+from collections import Counter
+from collections.abc import Callable
+from functools import lru_cache
 from pathlib import Path
+
+try:
+    import readline
+except ImportError:  # Windows sans pyreadline : tout marche, sans historique ni Tab
+    readline = None  # type: ignore[assignment]
 
 REPO_ROOT = Path(__file__).resolve().parent
 DEFAULT_EDITOR = os.environ.get("EX_EDITOR", "subl")
 HISTORY_FILE = Path.home() / ".local" / "state" / "ex_exercism_history"
 
 USE_COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
-USE_READLINE_PROMPT = USE_COLOR and sys.stdin.isatty()
+USE_READLINE_PROMPT = USE_COLOR and sys.stdin.isatty() and readline is not None
 
 TRACK_ALIASES: dict[str, str] = {
     "py": "python",
@@ -49,112 +56,43 @@ TRACK_ALIASES: dict[str, str] = {
     "clj": "clojure",
 }
 
-KNOWN_TRACKS: set[str] = {
-    "awk",
-    "bash",
-    "c",
-    "clojure",
-    "coffeescript",
-    "common-lisp",
-    "cpp",
-    "crystal",
-    "csharp",
-    "d",
-    "dart",
-    "elixir",
-    "elm",
-    "erlang",
-    "fortran",
-    "fsharp",
-    "gleam",
-    "go",
-    "groovy",
-    "haskell",
-    "java",
-    "javascript",
-    "jq",
-    "julia",
-    "kotlin",
-    "lua",
-    "nim",
-    "ocaml",
-    "perl5",
-    "pharo-smalltalk",
-    "php",
-    "prolog",
-    "purescript",
-    "python",
-    "r",
-    "racket",
-    "ruby",
-    "rust",
-    "scala",
-    "scheme",
-    "sml",
-    "sqlite",
-    "swift",
-    "tcl",
-    "typescript",
-    "vlang",
-    "wasm",
-    "wren",
-    "x86-64-assembly",
-    "zig",
+KNOWN_TRACKS = frozenset(
+    """
+    awk bash c clojure coffeescript common-lisp cpp crystal csharp d dart elixir
+    elm erlang fortran fsharp gleam go groovy haskell java javascript jq julia
+    kotlin lua nim ocaml perl5 pharo-smalltalk php prolog purescript python r
+    racket ruby rust scala scheme sml sqlite swift tcl typescript vlang wasm
+    wren x86-64-assembly zig
+    """.split()
+)
+
+IGNORED_DIRS = frozenset(
+    ".git .exercism .pytest_cache .gradle __pycache__ node_modules target build "
+    "bin obj CMakeFiles vendor".split()
+)
+IGNORED_SUFFIXES = (".out", ".o", ".pyc")
+
+# Commandes proposées par Tab selon le contexte (début de ligne).
+CMDS_EXERCISE = (
+    "test watch submit commit open readme hints status push back go ls "
+    "redownload help exit"
+).split()
+CMDS_TRACK = "ls tracks back open status push resume help exit".split()
+CMDS_ROOT = "tracks ls resume status push help exit".split()
+
+# Fichiers de documentation, du format Exercism actuel (.docs/) au format historique.
+DOC_FILES: dict[str, tuple[str, ...]] = {
+    "readme": (
+        ".docs/introduction.md",
+        ".docs/instructions.md",
+        ".docs/instructions.append.md",
+        "README.md",
+    ),
+    "hints": (".docs/hints.md", "HINTS.md"),
 }
 
-IGNORED_DIRS: set[str] = {
-    ".git",
-    ".exercism",
-    ".pytest_cache",
-    ".gradle",
-    "__pycache__",
-    "node_modules",
-    "target",
-    "build",
-    "bin",
-    "obj",
-    "CMakeFiles",
-    "vendor",
-}
 
-BUILTIN_COMMANDS: set[str] = {
-    "help",
-    "h",
-    "?",
-    "exit",
-    "quit",
-    "q",
-    "tracks",
-    "ls",
-    "list",
-    "use",
-    "track",
-    "cd",
-    "go",
-    "ex",
-    "get",
-    "back",
-    "..",
-    "test",
-    "t",
-    "watch",
-    "w",
-    "submit",
-    "s",
-    "commit",
-    "push",
-    "status",
-    "st",
-    "open",
-    "o",
-    "readme",
-    "r",
-    "hints",
-    "redownload",
-    "resume",
-    "clear",
-    "cls",
-}
+# ───────────────────────────── Affichage ─────────────────────────────
 
 
 def color(text: str, code: str, *, for_prompt: bool = False) -> str:
@@ -169,20 +107,27 @@ def plural(n: int, singular: str, plural_form: str | None = None) -> str:
     return f"{n} {singular if n <= 1 else (plural_form or singular + 's')}"
 
 
+def _say(symbol: str, code: str, msg: str) -> None:
+    print(f"{color(symbol, code)} {msg}")
+
+
 def info(msg: str) -> None:
-    print(f"{color('ℹ', '36')} {msg}")
+    _say("ℹ", "36", msg)
 
 
 def ok(msg: str) -> None:
-    print(f"{color('✓', '32;1')} {msg}")
+    _say("✓", "32;1", msg)
 
 
 def warn(msg: str) -> None:
-    print(f"{color('!', '33;1')} {msg}")
+    _say("!", "33;1", msg)
 
 
 def err(msg: str) -> None:
-    print(f"{color('✗', '31;1')} {msg}")
+    _say("✗", "31;1", msg)
+
+
+# ───────────────────────── Système de fichiers / git ─────────────────────────
 
 
 def run_cmd(
@@ -191,35 +136,39 @@ def run_cmd(
     cwd: Path,
     capture: bool = False,
 ) -> subprocess.CompletedProcess[str]:
-    if capture:
-        return subprocess.run(cmd, cwd=cwd, text=True, capture_output=True)
-    return subprocess.run(cmd, cwd=cwd)
+    try:
+        return subprocess.run(cmd, cwd=cwd, text=True, errors="replace", capture_output=capture)
+    except FileNotFoundError:
+        return subprocess.CompletedProcess(cmd, 127, "", f"{cmd[0]}: commande introuvable")
 
 
-def local_tracks() -> list[str]:
-    tracks: list[str] = []
-    for entry in sorted(REPO_ROOT.iterdir()):
-        if not entry.is_dir() or entry.name.startswith("."):
-            continue
-        if entry.name in KNOWN_TRACKS or any(
-            (sub / ".exercism").is_dir()
-            for sub in entry.iterdir()
-            if sub.is_dir()
-        ):
-            tracks.append(entry.name)
-    return tracks
+@lru_cache(maxsize=1)
+def local_tracks() -> tuple[str, ...]:
+    """Tracks présents à la racine du dépôt (mis en cache jusqu'à `cache_clear()`)."""
+
+    def is_track(entry: Path) -> bool:
+        if entry.name in KNOWN_TRACKS:
+            return True
+        try:
+            return any((sub / ".exercism").is_dir() for sub in entry.iterdir() if sub.is_dir())
+        except OSError:
+            return False
+
+    return tuple(
+        entry.name
+        for entry in sorted(REPO_ROOT.iterdir())
+        if entry.is_dir() and not entry.name.startswith(".") and is_track(entry)
+    )
 
 
-def all_tracks() -> set[str]:
-    return KNOWN_TRACKS | set(local_tracks())
+def all_tracks() -> frozenset[str]:
+    return KNOWN_TRACKS | frozenset(local_tracks())
 
 
 def resolve_track(name: str) -> str | None:
     key = name.strip().lower()
     mapped = TRACK_ALIASES.get(key, key)
-    if mapped in all_tracks():
-        return mapped
-    return None
+    return mapped if mapped in KNOWN_TRACKS or mapped in local_tracks() else None
 
 
 def local_exercises(track: str) -> list[str]:
@@ -233,52 +182,43 @@ def local_exercises(track: str) -> list[str]:
     )
 
 
-def dirty_exercises() -> dict[tuple[str, str], set[str]]:
-    """Retourne les exercices avec des modifications non commitées via git status."""
-    res = run_cmd(
-        ["git", "status", "--porcelain", "-uall"],
-        cwd=REPO_ROOT,
-        capture=True,
-    )
+def dirty_exercises() -> set[tuple[str, str]]:
+    """Exercices `(track, exercice)` avec des modifications non commitées (git status)."""
+    res = run_cmd(["git", "status", "--porcelain", "-z", "-uall"], cwd=REPO_ROOT, capture=True)
     if res.returncode != 0:
-        return {}
-    tracks = set(local_tracks()) | KNOWN_TRACKS
-    dirty: dict[tuple[str, str], set[str]] = {}
-    for line in res.stdout.splitlines():
-        if len(line) < 4:
+        return set()
+    tracks = all_tracks()
+    dirty: set[tuple[str, str]] = set()
+    entries = iter(res.stdout.split("\0"))
+    for entry in entries:  # format : "XY chemin" (sans guillemets grâce à -z)
+        if len(entry) < 4:
             continue
-        code = line[:2].strip()
-        path_str = line[3:].strip()
-        if " -> " in path_str:
-            path_str = path_str.split(" -> ", 1)[1]
-        path_str = path_str.strip('"')
-        parts = Path(path_str).parts
-        if len(parts) >= 2 and parts[0] in tracks:
-            key = (parts[0], parts[1])
-            dirty.setdefault(key, set()).add(code or "M")
+        if entry[0] in "RC":  # renommage/copie : l'entrée suivante est le chemin d'origine
+            next(entries, None)
+        parts = Path(entry[3:]).parts
+        if len(parts) >= 3 and parts[0] in tracks:
+            dirty.add((parts[0], parts[1]))
     return dirty
 
 
 def read_exercism_config(ex_dir: Path) -> dict:
     cfg = ex_dir / ".exercism" / "config.json"
-    if not cfg.is_file():
-        return {}
     try:
         return json.loads(cfg.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return {}
 
 
-def snapshot_mtimes(ex_dir: Path) -> dict[str, float]:
-    snap: dict[str, float] = {}
+def snapshot_mtimes(ex_dir: Path) -> dict[str, int]:
+    snap: dict[str, int] = {}
     for root, dirs, files in os.walk(ex_dir):
         dirs[:] = [d for d in dirs if d not in IGNORED_DIRS and not d.startswith(".")]
         for fname in files:
-            if fname.startswith(".") or fname.endswith((".out", ".o", ".pyc")):
+            if fname.startswith(".") or fname.endswith(IGNORED_SUFFIXES):
                 continue
-            fpath = Path(root) / fname
+            path = os.path.join(root, fname)
             try:
-                snap[str(fpath.relative_to(ex_dir))] = fpath.stat().st_mtime
+                snap[path] = os.stat(path).st_mtime_ns
             except OSError:
                 pass
     return snap
@@ -289,37 +229,27 @@ def parse_exercism_download(tokens: list[str]) -> tuple[str | None, str | None, 
     track: str | None = None
     exercise: str | None = None
     force = False
-    i = 2
-    while i < len(tokens):
-        tok = tokens[i]
-        if tok in ("-t", "--track") and i + 1 < len(tokens):
-            track = tokens[i + 1]
-            i += 2
-        elif tok.startswith("--track="):
-            track = tok.split("=", 1)[1]
-            i += 1
-        elif tok in ("-e", "--exercise") and i + 1 < len(tokens):
-            exercise = tokens[i + 1]
-            i += 2
-        elif tok.startswith("--exercise="):
-            exercise = tok.split("=", 1)[1]
-            i += 1
+    rest = iter(tokens[2:])
+    for tok in rest:
+        flag, has_value, value = tok.partition("=")
+        if flag in ("-t", "--track"):
+            track = value if has_value else next(rest, None)
+        elif flag in ("-e", "--exercise"):
+            exercise = value if has_value else next(rest, None)
         elif tok in ("-F", "--force"):
             force = True
-            i += 1
-        else:
-            i += 1
     return track, exercise, force
 
 
+# ───────────────────────────── Lancement des tests ─────────────────────────────
+
+
 def detect_js_runner(ex_dir: Path) -> list[str]:
-    pkg_path = ex_dir / "package.json"
     use_pnpm = (ex_dir / "pnpm-lock.yaml").is_file()
-    if pkg_path.is_file():
+    if not use_pnpm:
         try:
-            pkg = json.loads(pkg_path.read_text(encoding="utf-8"))
-            if "pnpm" in str(pkg.get("packageManager", "")):
-                use_pnpm = True
+            pkg = json.loads((ex_dir / "package.json").read_text(encoding="utf-8"))
+            use_pnpm = "pnpm" in str(pkg.get("packageManager", ""))
         except (OSError, json.JSONDecodeError):
             pass
 
@@ -333,151 +263,161 @@ def detect_js_runner(ex_dir: Path) -> list[str]:
     return ["npm"]
 
 
+def _run_tests(cmd: list[str], cwd: Path) -> bool:
+    if not shutil.which(cmd[0]):
+        err(f"Commande introuvable : {cmd[0]}")
+        return False
+    print(color(f"$ {shlex.join(cmd)}", "90"))
+    try:
+        return run_cmd(cmd, cwd=cwd).returncode == 0
+    except KeyboardInterrupt:
+        print()
+        warn("Tests interrompus.")
+        return False
+
+
+def _test_files(ex_dir: Path, pattern: str) -> list[str]:
+    """Fichiers de test déclarés dans .exercism/config.json, sinon détectés par motif."""
+    declared = read_exercism_config(ex_dir).get("files", {}).get("test", [])
+    files = [f for f in declared if (ex_dir / f).is_file()]
+    return files or [p.name for p in sorted(ex_dir.glob(pattern))]
+
+
+def _tests_python(d: Path, a: list[str]) -> bool:
+    return _run_tests([sys.executable, "-m", "pytest", "-o", "markers=task", *a], d)
+
+
+def _tests_c(d: Path, a: list[str]) -> bool:
+    return _run_tests(["make", *(a or ["test"])], d)
+
+
+_CPP_ALL_MARKERS = (
+    "EXERCISM_RUN_ALL_TESTS:BOOL=ON",
+    "EXERCISM_RUN_ALL_TESTS:UNINITIALIZED=ON",
+    "EXERCISM_RUN_ALL_TESTS:UNINITIALIZED=1",
+)
+
+
+def _tests_cpp(d: Path, a: list[str]) -> bool:
+    if (d / "CMakeCache.txt").is_file():  # build "in-tree"
+        return _run_tests(["make", *a], d)
+    run_all = a == ["all"]
+    need_configure = True
+    try:
+        cache = (d / "build" / "CMakeCache.txt").read_text(encoding="utf-8", errors="ignore")
+        need_configure = any(m in cache for m in _CPP_ALL_MARKERS) != run_all
+    except OSError:
+        pass
+    if need_configure:
+        flag = "ON" if run_all else "OFF"
+        if not _run_tests(["cmake", "-B", "build", f"-DEXERCISM_RUN_ALL_TESTS={flag}"], d):
+            return False
+    return _run_tests(["cmake", "--build", "build", *([] if run_all else a)], d)
+
+
+def _tests_gradle(d: Path, a: list[str]) -> bool:
+    if (d / "gradlew").is_file():
+        return _run_tests(["sh", "./gradlew", "test", *a], d)
+    return _run_tests(["gradle", "test", *a], d)
+
+
+def _tests_node(d: Path, a: list[str]) -> bool:
+    runner = detect_js_runner(d)
+    if not (d / "node_modules").is_dir():
+        info("node_modules absent : installation des dépendances...")
+        if not _run_tests([*runner, "install"], d):
+            return False
+    return _run_tests([*runner, "test", *a], d)
+
+
+def _tests_ruby(d: Path, a: list[str]) -> bool:
+    files = _test_files(d, "*_test.rb")
+    if not files:
+        err("Aucun fichier *_test.rb trouvé.")
+        return False
+    return all(_run_tests(["ruby", f, *a], d) for f in files)
+
+
+def _tests_bash(d: Path, a: list[str]) -> bool:
+    files = _test_files(d, "*.bats")
+    if not files:
+        err("Aucun fichier .bats trouvé.")
+        return False
+    return _run_tests(["bats", *files, *a], d)
+
+
+def _tests_rust(d: Path, a: list[str]) -> bool:
+    if a == ["all"]:
+        return _run_tests(["cargo", "test", "--", "--include-ignored"], d)
+    return _run_tests(["cargo", "test", *a], d)
+
+
+def _tests_haskell(d: Path, a: list[str]) -> bool:
+    if (d / "stack.yaml").is_file() and shutil.which("stack"):
+        return _run_tests(["stack", "test", *a], d)
+    return _run_tests(["cabal", "test", *a], d)
+
+
+# Tracks dont la commande de test est fixe (les arguments utilisateur sont ajoutés à la fin).
+SIMPLE_TEST_COMMANDS: dict[str, tuple[str, ...]] = {
+    "csharp": ("dotnet", "test"),
+    "lua": ("busted",),
+    "x86-64-assembly": ("make",),
+    "go": ("go", "test", "-v", "./..."),
+    "zig": ("zig", "build", "test"),
+    "elixir": ("mix", "test"),
+    "scala": ("sbt", "test"),
+    "php": ("phpunit",),
+    "swift": ("swift", "test"),
+    "ocaml": ("dune", "runtest"),
+    "gleam": ("gleam", "test"),
+    "perl5": ("prove",),
+}
+
+# Tracks nécessitant une logique dédiée : (dossier de l'exercice, arguments) -> succès.
+TEST_RUNNERS: dict[str, Callable[[Path, list[str]], bool]] = {
+    "python": _tests_python,
+    "c": _tests_c,
+    "cpp": _tests_cpp,
+    "java": _tests_gradle,
+    "kotlin": _tests_gradle,
+    "javascript": _tests_node,
+    "typescript": _tests_node,
+    "ruby": _tests_ruby,
+    "rust": _tests_rust,
+    "bash": _tests_bash,
+    "haskell": _tests_haskell,
+}
+
+
 def run_tests_for_exercise(track: str, ex_dir: Path, extra_args: list[str]) -> bool:
     """Exécute la commande de test adaptée au langage. Retourne True si les tests passent."""
-    cfg = read_exercism_config(ex_dir)
-    test_files: list[str] = cfg.get("files", {}).get("test", [])
+    runner = TEST_RUNNERS.get(track)
+    if runner:
+        return runner(ex_dir, extra_args)
 
-    def execute(cmd: list[str]) -> bool:
-        binary = cmd[0]
-        if not (binary.startswith("./") or binary.startswith("/") or shutil.which(binary)):
-            err(f"Commande introuvable : {binary}")
-            return False
-        print(color(f"$ {' '.join(cmd)}", "90"))
-        try:
-            res = run_cmd(cmd, cwd=ex_dir)
-            return res.returncode == 0
-        except KeyboardInterrupt:
-            print()
-            warn("Tests interrompus.")
-            return False
+    simple = SIMPLE_TEST_COMMANDS.get(track)
+    if simple:
+        return _run_tests([*simple, *extra_args], ex_dir)
 
-    if track == "python":
-        return execute([sys.executable, "-m", "pytest", "-o", "markers=task", *extra_args])
-
-    if track == "c":
-        if extra_args:
-            return execute(["make", *extra_args])
-        return execute(["make", "test"])
-
-    if track == "cpp":
-        if (ex_dir / "CMakeCache.txt").is_file():
-            return execute(["make", *extra_args])
-        run_all = extra_args == ["all"]
-        build_dir = ex_dir / "build"
-        cache_file = build_dir / "CMakeCache.txt"
-        need_configure = not cache_file.is_file()
-        if not need_configure:
-            try:
-                cache_txt = cache_file.read_text(encoding="utf-8", errors="ignore")
-                has_all = (
-                    "EXERCISM_RUN_ALL_TESTS:BOOL=ON" in cache_txt
-                    or "EXERCISM_RUN_ALL_TESTS:UNINITIALIZED=ON" in cache_txt
-                    or "EXERCISM_RUN_ALL_TESTS:UNINITIALIZED=1" in cache_txt
-                )
-                if has_all != run_all:
-                    need_configure = True
-            except OSError:
-                need_configure = True
-        if need_configure:
-            flag = "ON" if run_all else "OFF"
-            if not execute(["cmake", "-B", "build", f"-DEXERCISM_RUN_ALL_TESTS={flag}"]):
-                return False
-        build_args = [] if run_all else extra_args
-        return execute(["cmake", "--build", "build", *build_args])
-
-    if track == "csharp":
-        return execute(["dotnet", "test", *extra_args])
-
-    if track in ("java", "kotlin"):
-        if (ex_dir / "gradlew").is_file():
-            return execute(["sh", "./gradlew", "test", *extra_args])
-        return execute(["gradle", "test", *extra_args])
-
-    if track in ("javascript", "typescript"):
-        runner = detect_js_runner(ex_dir)
-        if not (ex_dir / "node_modules").is_dir():
-            info("node_modules absent : installation des dépendances...")
-            if not execute([*runner, "install"]):
-                return False
-        return execute([*runner, "test", *extra_args])
-
-    if track == "lua":
-        return execute(["busted", *extra_args])
-
-    if track == "ruby":
-        files = [f for f in test_files if (ex_dir / f).is_file()]
-        if not files:
-            files = [p.name for p in sorted(ex_dir.glob("*_test.rb"))]
-        if not files:
-            err("Aucun fichier *_test.rb trouvé.")
-            return False
-        return all(execute(["ruby", f, *extra_args]) for f in files)
-
-    if track == "rust":
-        if extra_args == ["all"]:
-            return execute(["cargo", "test", "--", "--include-ignored"])
-        return execute(["cargo", "test", *extra_args])
-
-    if track == "bash":
-        files = [f for f in test_files if (ex_dir / f).is_file()]
-        if not files:
-            files = [p.name for p in sorted(ex_dir.glob("*.bats"))]
-        if not files:
-            err("Aucun fichier .bats trouvé.")
-            return False
-        return execute(["bats", *files, *extra_args])
-
-    if track == "x86-64-assembly":
-        return execute(["make", *extra_args])
-
-    if track == "go":
-        return execute(["go", "test", "-v", "./...", *extra_args])
-
-    if track == "zig":
-        return execute(["zig", "build", "test", *extra_args])
-
-    if track == "elixir":
-        return execute(["mix", "test", *extra_args])
-
-    if track == "haskell":
-        if (ex_dir / "stack.yaml").is_file() and shutil.which("stack"):
-            return execute(["stack", "test", *extra_args])
-        return execute(["cabal", "test", *extra_args])
-
-    if track == "scala":
-        return execute(["sbt", "test", *extra_args])
-
-    if track == "php":
-        return execute(["phpunit", *extra_args])
-
-    if track == "swift":
-        return execute(["swift", "test", *extra_args])
-
-    if track == "ocaml":
-        return execute(["dune", "runtest", *extra_args])
-
-    if track == "gleam":
-        return execute(["gleam", "test", *extra_args])
-
-    if track == "perl5":
-        return execute(["prove", *extra_args])
-
-    # Auto-détection générique pour d'autres tracks
+    # Auto-détection générique pour les autres tracks
     if (ex_dir / "Makefile").is_file() or (ex_dir / "makefile").is_file():
-        return execute(["make", *extra_args])
+        return _run_tests(["make", *extra_args], ex_dir)
     if (ex_dir / "Cargo.toml").is_file():
-        return execute(["cargo", "test", *extra_args])
+        return _run_tests(["cargo", "test", *extra_args], ex_dir)
     if (ex_dir / "package.json").is_file():
-        return execute([*detect_js_runner(ex_dir), "test", *extra_args])
+        return _tests_node(ex_dir, extra_args)
     if (ex_dir / "go.mod").is_file():
-        return execute(["go", "test", "-v", "./...", *extra_args])
+        return _run_tests(["go", "test", "-v", "./...", *extra_args], ex_dir)
 
     err(
         f"Pas de commande de test configurée pour '{track}'. "
         "Consultez HELP.md ou lancez une commande avec !<commande>."
     )
     return False
+
+
+# ───────────────────────────────── REPL ─────────────────────────────────
 
 
 class ExercismREPL:
@@ -487,7 +427,38 @@ class ExercismREPL:
         self.track: str | None = None
         self.exercise: str | None = None
         self.last_test_ok: bool | None = None
-        self.last_test_snapshot: dict[str, float] | None = None
+        self.last_test_snapshot: dict[str, int] | None = None
+        self._matches: list[str] = []
+        self.commands = self._build_commands()
+
+    def _build_commands(self) -> dict[str, Callable[[list[str]], None]]:
+        table: dict[str, Callable[[list[str]], None]] = {}
+        groups: tuple[tuple[str, Callable[[list[str]], None]], ...] = (
+            ("help h ?", lambda a: self.cmd_help()),
+            ("clear cls", lambda a: self.cmd_clear()),
+            ("tracks", lambda a: self.cmd_tracks()),
+            ("ls list", lambda a: self.cmd_ls()),
+            ("resume", lambda a: self.cmd_resume()),
+            ("status st", lambda a: self.cmd_status()),
+            ("push", self.cmd_push),
+            ("open o", lambda a: self.open_editor()),
+            ("readme r", lambda a: self.cmd_show_doc("readme")),
+            ("hints", lambda a: self.cmd_show_doc("hints")),
+            ("back ..", lambda a: self.cmd_back()),
+            ("use track cd", self.cmd_use),
+            ("go ex get", self.cmd_go),
+            ("redownload", lambda a: self.cmd_redownload()),
+            ("test t", self.cmd_test),
+            ("watch w", self.cmd_watch),
+            ("submit s", self.cmd_submit),
+            ("commit", self.cmd_commit),
+        )
+        for names, fn in groups:
+            for name in names.split():
+                table[name] = fn
+        return table
+
+    # ── État ──
 
     @property
     def track_dir(self) -> Path | None:
@@ -507,6 +478,11 @@ class ExercismREPL:
             return self.track_dir
         return REPO_ROOT
 
+    def clear_exercise(self) -> None:
+        self.exercise = None
+        self.last_test_ok = None
+        self.last_test_snapshot = None
+
     def prompt(self) -> str:
         base = color("ex", "35;1", for_prompt=True)
         if self.track and self.exercise:
@@ -522,7 +498,11 @@ class ExercismREPL:
             return f"{base} [{ctx}] > "
         return f"{base} > "
 
+    # ── readline ──
+
     def setup_readline(self) -> None:
+        if readline is None:
+            return
         readline.set_completer_delims(" \t\n")
         readline.set_completer(self.complete)
         readline.parse_and_bind("tab: complete")
@@ -534,6 +514,8 @@ class ExercismREPL:
             pass
 
     def save_history(self) -> None:
+        if readline is None:
+            return
         try:
             HISTORY_FILE.parent.mkdir(parents=True, exist_ok=True)
             readline.write_history_file(str(HISTORY_FILE))
@@ -541,73 +523,47 @@ class ExercismREPL:
             pass
 
     def complete(self, text: str, state: int) -> str | None:
+        # readline rappelle cette fonction pour state = 0, 1, 2... : on ne calcule qu'une fois.
+        if state == 0:
+            self._matches = self._candidates(text)
+        return self._matches[state] if state < len(self._matches) else None
+
+    def _candidates(self, text: str) -> list[str]:
         buf = readline.get_line_buffer()
         parts = buf.lstrip().split()
-        completing_first = len(parts) == 0 or (len(parts) == 1 and not buf.endswith(" "))
+        completing_first = not parts or (len(parts) == 1 and not buf.endswith(" "))
 
-        candidates: list[str] = []
+        pool: list[str] | set[str] | frozenset[str]
         if completing_first:
             if "/" in text:
-                tr_part, ex_part = text.split("/", 1)
+                tr_part, _, ex_part = text.partition("/")
                 resolved = resolve_track(tr_part)
-                if resolved:
-                    candidates = [
-                        f"{resolved}/{e}"
-                        for e in local_exercises(resolved)
-                        if e.startswith(ex_part)
-                    ]
-            elif self.track and self.exercise:
-                cmds = [
-                    "test",
-                    "watch",
-                    "submit",
-                    "commit",
-                    "open",
-                    "readme",
-                    "hints",
-                    "status",
-                    "push",
-                    "back",
-                    "go",
-                    "ls",
-                    "redownload",
-                    "help",
-                    "exit",
+                if not resolved:
+                    return []
+                return [
+                    f"{resolved}/{e}" for e in local_exercises(resolved) if e.startswith(ex_part)
                 ]
-                candidates = [c for c in cmds if c.startswith(text)]
+            if self.track and self.exercise:
+                pool = CMDS_EXERCISE
             elif self.track:
-                cmds = [
-                    "ls",
-                    "tracks",
-                    "back",
-                    "open",
-                    "status",
-                    "push",
-                    "resume",
-                    "help",
-                    "exit",
-                ]
-                pool = sorted(set(local_exercises(self.track)) | set(cmds) | set(local_tracks()))
-                candidates = [c for c in pool if c.startswith(text)]
+                pool = {*local_exercises(self.track), *CMDS_TRACK, *local_tracks()}
             else:
-                cmds = ["tracks", "ls", "resume", "status", "push", "help", "exit"]
-                pool = sorted(set(local_tracks()) | set(cmds) | KNOWN_TRACKS)
-                candidates = [c for c in pool if c.startswith(text)]
+                pool = {*local_tracks(), *CMDS_ROOT, *KNOWN_TRACKS}
         else:
             cmd = parts[0].lower()
             if cmd in ("use", "track", "cd"):
-                candidates = [t for t in sorted(all_tracks()) if t.startswith(text)]
+                pool = all_tracks()
             elif cmd in ("go", "ex", "get") and self.track:
-                candidates = [e for e in local_exercises(self.track) if e.startswith(text)]
+                pool = local_exercises(self.track)
             elif cmd in ("test", "t"):
-                opts = ["all"]
-                if self.track == "c":
-                    opts.extend(["memcheck", "clean"])
-                candidates = [o for o in opts if o.startswith(text)]
+                pool = ["all", "memcheck", "clean"] if self.track == "c" else ["all"]
             elif cmd in ("submit", "s"):
-                candidates = [o for o in ["--force"] if o.startswith(text)]
+                pool = ["--force"]
+            else:
+                return []
+        return sorted(c for c in pool if c.startswith(text))
 
-        return candidates[state] if state < len(candidates) else None
+    # ── Sélection de track / exercice ──
 
     def open_editor(self, target: Path | None = None) -> None:
         dest = target or self.current_cwd
@@ -628,14 +584,12 @@ class ExercismREPL:
 
     def set_track(self, track: str) -> None:
         self.track = track
-        self.exercise = None
-        self.last_test_ok = None
-        self.last_test_snapshot = None
+        self.clear_exercise()
         exs = local_exercises(track)
-        dirty = [e for (t, e) in dirty_exercises() if t == track]
+        dirty = sorted(e for (t, e) in dirty_exercises() if t == track)
         msg = f"Track : {color(track, '34;1')} ({plural(len(exs), 'exercice local', 'exercices locaux')})"
         if dirty:
-            msg += f" — en cours : {color(', '.join(sorted(dirty)), '33')}"
+            msg += f" — en cours : {color(', '.join(dirty), '33')}"
         ok(msg)
 
     def select_or_download_exercise(
@@ -647,13 +601,15 @@ class ExercismREPL:
         open_in_editor: bool | None = None,
     ) -> None:
         if track is not None:
-            resolved = resolve_track(track)
-            self.track = resolved or track.lower()
+            self.track = resolve_track(track) or track.lower()
         if not self.track:
             err("Choisissez d'abord un track (ex: python).")
             return
 
         slug = exercise.strip().lower().replace("_", "-")
+        if not slug:
+            err("Nom d'exercice manquant.")
+            return
         ex_dir = REPO_ROOT / self.track / slug
 
         if force or not ex_dir.is_dir():
@@ -664,9 +620,8 @@ class ExercismREPL:
             if force:
                 cmd.append("--force")
             info(f"Téléchargement de {self.track}/{slug}...")
-            print(color(f"$ {' '.join(cmd)}", "90"))
-            res = run_cmd(cmd, cwd=REPO_ROOT)
-            if res.returncode != 0:
+            print(color(f"$ {shlex.join(cmd)}", "90"))
+            if run_cmd(cmd, cwd=REPO_ROOT).returncode != 0:
                 err(f"Échec du téléchargement de {self.track}/{slug}.")
                 return
             if not ex_dir.is_dir():
@@ -675,17 +630,26 @@ class ExercismREPL:
                     "Vérifiez `exercism workspace`."
                 )
                 return
+            local_tracks.cache_clear()
             ok(f"Téléchargé : {self.track}/{slug}")
         else:
             ok(f"Sélectionné : {self.track}/{slug}")
 
+        self.clear_exercise()
         self.exercise = slug
-        self.last_test_ok = None
-        self.last_test_snapshot = None
 
-        should_open = self.auto_open if open_in_editor is None else open_in_editor
-        if should_open:
+        if self.auto_open if open_in_editor is None else open_in_editor:
             self.open_editor(ex_dir)
+
+    def select_target(self, target: str) -> None:
+        """`exercice` (track actif) ou `track/exercice`."""
+        tr_part, sep, ex_part = target.partition("/")
+        if sep:
+            self.select_or_download_exercise(ex_part, track=tr_part)
+        else:
+            self.select_or_download_exercise(target)
+
+    # ── Tests ──
 
     def cmd_test(self, args: list[str]) -> bool:
         if not self.track or not self.exercise or not self.exercise_dir:
@@ -724,6 +688,8 @@ class ExercismREPL:
             return False
         return snapshot_mtimes(self.exercise_dir) == self.last_test_snapshot
 
+    # ── Git / soumission ──
+
     def git_commit_current(self, custom_msg: str | None = None) -> bool:
         if not self.track or not self.exercise:
             err("Aucun exercice actif.")
@@ -731,24 +697,16 @@ class ExercismREPL:
         rel_path = f"{self.track}/{self.exercise}"
         commit_msg = custom_msg or f"{self.track}: {self.exercise}"
 
-        add_res = run_cmd(["git", "add", "--", rel_path], cwd=REPO_ROOT)
-        if add_res.returncode != 0:
+        if run_cmd(["git", "add", "--", rel_path], cwd=REPO_ROOT).returncode != 0:
             err("Échec de `git add`.")
             return False
 
-        diff_res = run_cmd(
-            ["git", "diff", "--cached", "--quiet", "--", rel_path],
-            cwd=REPO_ROOT,
-        )
-        if diff_res.returncode == 0:
+        staged = run_cmd(["git", "diff", "--cached", "--quiet", "--", rel_path], cwd=REPO_ROOT)
+        if staged.returncode == 0:
             warn(f"Aucun changement à commiter pour {rel_path}.")
             return True
 
-        commit_res = run_cmd(
-            ["git", "commit", "-m", commit_msg, "--", rel_path],
-            cwd=REPO_ROOT,
-        )
-        if commit_res.returncode != 0:
+        if run_cmd(["git", "commit", "-m", commit_msg, "--", rel_path], cwd=REPO_ROOT).returncode != 0:
             err("Échec de `git commit`.")
             return False
 
@@ -760,13 +718,8 @@ class ExercismREPL:
             err("Aucun exercice actif.")
             return
 
-        force = False
-        files: list[str] = []
-        for a in args:
-            if a in ("-f", "--force"):
-                force = True
-            else:
-                files.append(a)
+        force = any(a in ("-f", "--force") for a in args)
+        files = [a for a in args if a not in ("-f", "--force")]
 
         if not force and not self.tests_fresh_and_passing():
             reason = (
@@ -795,9 +748,8 @@ class ExercismREPL:
             err("CLI `exercism` introuvable dans le PATH.")
             return
         submit_cmd = ["exercism", "submit", *files]
-        print(color(f"$ {' '.join(submit_cmd)}", "90"))
-        res = run_cmd(submit_cmd, cwd=self.exercise_dir)
-        if res.returncode != 0:
+        print(color(f"$ {shlex.join(submit_cmd)}", "90"))
+        if run_cmd(submit_cmd, cwd=self.exercise_dir).returncode != 0:
             err("Échec de `exercism submit`. L'exercice reste actif (utilisez `commit` si déjà soumis).")
             return
         ok(f"Soumis sur Exercism : {self.track}/{self.exercise}")
@@ -807,23 +759,62 @@ class ExercismREPL:
             return
 
         finished = f"{self.track}/{self.exercise}"
-        self.exercise = None
-        self.last_test_ok = None
-        self.last_test_snapshot = None
+        self.clear_exercise()
         ok(f"Terminé : {finished}. Prêt pour le prochain exercice en {self.track} !")
 
     def cmd_commit(self, args: list[str]) -> None:
+        if self.git_commit_current(" ".join(args).strip() or None):
+            self.clear_exercise()
+
+    def cmd_push(self, args: list[str]) -> None:
+        if run_cmd(["git", "push", *args], cwd=REPO_ROOT).returncode == 0:
+            ok("git push réussi.")
+
+    # ── Navigation / affichage ──
+
+    def cmd_back(self) -> None:
+        if self.exercise:
+            self.clear_exercise()
+            info(f"Exercice désélectionné (track : {self.track}).")
+        elif self.track:
+            self.track = None
+            info("Track désélectionné.")
+        else:
+            info("Déjà à la racine.")
+
+    def cmd_use(self, args: list[str]) -> None:
+        if not args:
+            self.track = None
+            self.clear_exercise()
+            info("Retour à la racine.")
+        elif args[0] == "..":
+            self.cmd_back()
+        elif "/" in args[0]:
+            self.select_target(args[0])
+        elif not (resolved := resolve_track(args[0])):
+            err(f"Track inconnu : '{args[0]}'.")
+        elif len(args) >= 2:
+            self.select_or_download_exercise(args[1], track=resolved)
+        else:
+            self.set_track(resolved)
+
+    def cmd_go(self, args: list[str]) -> None:
+        if not args:
+            err("Usage : go <exercice> (ou go <track>/<exercice>)")
+        else:
+            self.select_target(args[0])
+
+    def cmd_redownload(self) -> None:
         if not self.track or not self.exercise:
             err("Aucun exercice actif.")
             return
-        msg = " ".join(args).strip() or None
-        if self.git_commit_current(msg):
-            self.exercise = None
-            self.last_test_ok = None
-            self.last_test_snapshot = None
+        self.select_or_download_exercise(self.exercise, track=self.track, force=True)
+
+    def cmd_clear(self) -> None:
+        if sys.stdout.isatty():
+            print("\033[2J\033[3J\033[H", end="", flush=True)
 
     def cmd_ls(self) -> None:
-        dirty = dirty_exercises()
         if not self.track:
             self.cmd_tracks()
             return
@@ -831,30 +822,31 @@ class ExercismREPL:
         if not exs:
             info(f"Aucun exercice téléchargé pour {self.track}.")
             return
+        dirty = dirty_exercises()
         print(color(f"Exercices {self.track} ({len(exs)}) :", "1"))
         for ex in exs:
             marker = color("●", "32") if ex == self.exercise else " "
-            flags = dirty.get((self.track, ex))
-            suffix = f" {color('[modifié]', '33')}" if flags else ""
+            suffix = f" {color('[modifié]', '33')}" if (self.track, ex) in dirty else ""
             print(f"  {marker} {ex}{suffix}")
 
     def cmd_tracks(self) -> None:
         tracks = local_tracks()
-        dirty = dirty_exercises()
         if not tracks:
             info("Aucun track local trouvé.")
             return
+        dirty_per_track = Counter(t for t, _ in dirty_exercises())
         print(color("Tracks locaux :", "1"))
         for tr in tracks:
             count = len(local_exercises(tr))
             marker = color("●", "34") if tr == self.track else " "
-            dirty_count = sum(1 for (t, _) in dirty if t == tr)
-            extra = f" ({color(f'{dirty_count} en cours', '33')})" if dirty_count else ""
+            extra = (
+                f" ({color(f'{dirty_per_track[tr]} en cours', '33')})" if dirty_per_track[tr] else ""
+            )
             label = "exercice" if count <= 1 else "exercices"
             print(f"  {marker} {tr:<18} {count:>2} {label}{extra}")
 
     def cmd_resume(self) -> None:
-        dirty = sorted(dirty_exercises().keys())
+        dirty = sorted(dirty_exercises())
         if not dirty:
             info("Aucun exercice non commité détecté.")
             return
@@ -874,20 +866,24 @@ class ExercismREPL:
             tr, ex = dirty[int(choice) - 1]
             self.select_or_download_exercise(ex, track=tr)
 
-    def cmd_show_doc(self, filename: str) -> None:
+    def cmd_show_doc(self, kind: str) -> None:
+        """Affiche l'énoncé (`readme`) ou les indices (`hints`) de l'exercice actif."""
         if not self.exercise_dir:
             err("Aucun exercice actif.")
             return
-        doc = self.exercise_dir / filename
-        if not doc.is_file():
-            warn(f"{filename} introuvable dans {self.track}/{self.exercise}.")
+        docs = [self.exercise_dir / n for n in DOC_FILES[kind]]
+        docs = [d for d in docs if d.is_file()]
+        if not docs:
+            warn(f"Aucun fichier de {kind} trouvé dans {self.track}/{self.exercise}.")
             return
-        pager = shutil.which("bat") or shutil.which("less")
+        text = "\n\n".join(d.read_text(encoding="utf-8") for d in docs)
+        pager = shutil.which("bat") or shutil.which("batcat") or shutil.which("less")
         if pager and sys.stdout.isatty():
-            cmd = [pager, str(doc)] if pager.endswith("bat") else [pager, "-FRX", str(doc)]
-            run_cmd(cmd, cwd=self.exercise_dir)
+            is_bat = Path(pager).name in ("bat", "batcat")
+            cmd = [pager, "-l", "md", "-p"] if is_bat else [pager, "-FRX"]
+            subprocess.run(cmd, input=text, text=True, cwd=self.exercise_dir)
         else:
-            print(doc.read_text(encoding="utf-8"))
+            print(text)
 
     def cmd_status(self) -> None:
         if self.track and self.exercise:
@@ -919,7 +915,7 @@ class ExercismREPL:
   {color('submit', '32')} (s) [-f]      `exercism submit` + `git add` + `git commit -m "track: ex"`
   {color('commit', '32')} [msg]         Commit seul sans re-submit (défaut: `<track>: <exercice>`)
   {color('open', '32')} (o)             Rouvrir le dossier dans {self.editor}
-  {color('readme', '32')} (r) / {color('hints', '32')}   Afficher README.md ou HINTS.md
+  {color('readme', '32')} (r) / {color('hints', '32')}   Afficher l'énoncé (.docs/) ou les indices
   {color('redownload', '32')}           Re-télécharger avec `--force`
   {color('go <ex>', '32')}              Changer d'exercice sans faire `back`
 
@@ -933,6 +929,8 @@ class ExercismREPL:
   {color('clear', '33')} / {color('exit', '33')} (q)     Effacer l'écran / Quitter (ou Ctrl+D)
 """.strip()
         )
+
+    # ── Interpréteur de ligne ──
 
     def handle_line(self, raw_line: str) -> bool:
         """Traite une ligne saisie. Retourne False pour quitter le REPL."""
@@ -955,173 +953,61 @@ class ExercismREPL:
         except ValueError as exc:
             err(f"Erreur de syntaxe : {exc}")
             return True
-
         if not tokens:
             return True
 
-        cmd = tokens[0].lower()
-        args = tokens[1:]
+        cmd, args = tokens[0].lower(), tokens[1:]
 
         # Commande `exercism download ...` collée depuis le site
         if cmd == "exercism" and args and args[0] in ("download", "d"):
             tr, ex, force = parse_exercism_download(tokens)
             if not tr or not ex:
                 err("Format attendu : exercism download --track=<track> --exercise=<exercice>")
-                return True
-            self.select_or_download_exercise(ex, track=tr, force=force)
+            else:
+                self.select_or_download_exercise(ex, track=tr, force=force)
             return True
 
-        # Commandes intégrées
         if cmd in ("exit", "quit", "q"):
             return False
 
-        if cmd in ("help", "h", "?"):
-            self.cmd_help()
-            return True
-
-        if cmd in ("clear", "cls"):
-            os.system("clear")
-            return True
-
-        if cmd == "tracks":
-            self.cmd_tracks()
-            return True
-
-        if cmd in ("ls", "list"):
-            self.cmd_ls()
-            return True
-
-        if cmd == "resume":
-            self.cmd_resume()
-            return True
-
-        if cmd in ("status", "st"):
-            self.cmd_status()
-            return True
-
-        if cmd == "push":
-            res = run_cmd(["git", "push", *args], cwd=REPO_ROOT)
-            if res.returncode == 0:
-                ok("git push réussi.")
-            return True
-
-        if cmd in ("open", "o"):
-            self.open_editor()
-            return True
-
-        if cmd in ("readme", "r"):
-            self.cmd_show_doc("README.md")
-            return True
-
-        if cmd == "hints":
-            self.cmd_show_doc("HINTS.md")
-            return True
-
-        if cmd in ("back", ".."):
-            if self.exercise:
-                self.exercise = None
-                self.last_test_ok = None
-                self.last_test_snapshot = None
-                info(f"Exercice désélectionné (track : {self.track}).")
-            elif self.track:
-                self.track = None
-                info("Track désélectionné.")
-            else:
-                info("Déjà à la racine.")
-            return True
-
-        if cmd in ("use", "track", "cd"):
-            if not args:
-                self.track = None
-                self.exercise = None
-                info("Retour à la racine.")
-                return True
-            if args[0] == "..":
-                return self.handle_line("back")
-            if "/" in args[0]:
-                tr_part, ex_part = args[0].split("/", 1)
-                self.select_or_download_exercise(ex_part, track=tr_part)
-                return True
-            resolved = resolve_track(args[0])
-            if not resolved:
-                err(f"Track inconnu : '{args[0]}'.")
-                return True
-            if len(args) >= 2:
-                self.select_or_download_exercise(args[1], track=resolved)
-            else:
-                self.set_track(resolved)
-            return True
-
-        if cmd in ("go", "ex", "get"):
-            if not args:
-                err("Usage : go <exercice> (ou go <track>/<exercice>)")
-                return True
-            target = args[0]
-            if "/" in target:
-                tr_part, ex_part = target.split("/", 1)
-                self.select_or_download_exercise(ex_part, track=tr_part)
-            else:
-                self.select_or_download_exercise(target)
-            return True
-
-        if cmd == "redownload":
-            if not self.track or not self.exercise:
-                err("Aucun exercice actif.")
-                return True
-            self.select_or_download_exercise(self.exercise, track=self.track, force=True)
-            return True
-
-        if cmd in ("test", "t"):
-            self.cmd_test(args)
-            return True
-
-        if cmd in ("watch", "w"):
-            self.cmd_watch(args)
-            return True
-
-        if cmd in ("submit", "s"):
-            self.cmd_submit(args)
-            return True
-
-        if cmd == "commit":
-            self.cmd_commit(args)
+        # `r` et `go` sont à la fois des commandes et des tracks : sans argument ni
+        # exercice actif, on les lit comme des tracks.
+        handler = self.commands.get(cmd)
+        if handler and not (cmd in KNOWN_TRACKS and not args and self.exercise is None):
+            handler(args)
             return True
 
         # Syntaxe directe `<track>/<exercice>`
         if "/" in tokens[0] and not args:
-            tr_part, ex_part = tokens[0].split("/", 1)
-            if tr_part and ex_part:
-                resolved = resolve_track(tr_part)
-                if resolved:
-                    self.select_or_download_exercise(ex_part, track=resolved)
-                    return True
+            tr_part, _, ex_part = tokens[0].partition("/")
+            resolved = resolve_track(tr_part) if tr_part and ex_part else None
+            if resolved:
+                self.select_or_download_exercise(ex_part, track=resolved)
+                return True
 
         # Résolution contextuelle sans préfixe de commande
         if self.track is None:
             resolved = resolve_track(tokens[0])
-            if resolved:
-                if args:
-                    self.select_or_download_exercise(args[0], track=resolved)
-                else:
-                    self.set_track(resolved)
-                return True
-            err(f"Track ou commande inconnu : '{tokens[0]}'. Tapez `tracks` ou `help`.")
+            if not resolved:
+                err(f"Track ou commande inconnu : '{tokens[0]}'. Tapez `tracks` ou `help`.")
+            elif args:
+                self.select_or_download_exercise(args[0], track=resolved)
+            else:
+                self.set_track(resolved)
             return True
 
         if self.exercise is None:
-            # Si l'utilisateur tape un autre track (et pas un exercice local du track courant)
+            # Un autre track (et pas un exercice local du track courant) ?
             resolved = resolve_track(tokens[0])
             if resolved and resolved != self.track and not (REPO_ROOT / self.track / tokens[0]).is_dir():
                 if args:
                     self.select_or_download_exercise(args[0], track=resolved)
                 else:
                     self.set_track(resolved)
-                return True
-            # Sinon, c'est un nom d'exercice dans le track actif !
-            if args:
+            elif args:
                 err(f"Trop d'arguments : '{line}'. Tapez juste le nom de l'exercice ou `help`.")
-                return True
-            self.select_or_download_exercise(tokens[0])
+            else:
+                self.select_or_download_exercise(tokens[0])  # nom d'exercice du track actif
             return True
 
         # Track + exercice déjà actifs : éviter les typos qui téléchargeraient un faux exercice
@@ -1134,7 +1020,7 @@ class ExercismREPL:
     def print_banner(self) -> None:
         print(color("═══ Exercism Assistant ═══", "35;1"))
         print(color("Tapez `help` pour les commandes, Tab pour l'autocomplétion.", "90"))
-        dirty = sorted(dirty_exercises().keys())
+        dirty = sorted(dirty_exercises())
         if dirty and not self.exercise:
             items = ", ".join(f"{t}/{e}" for t, e in dirty)
             info(f"En cours (non commité) : {color(items, '33')}  (tapez `resume`)")
@@ -1148,16 +1034,16 @@ class ExercismREPL:
 
         if initial_track:
             resolved = resolve_track(initial_track)
-            if resolved:
-                if initial_exercise:
-                    self.select_or_download_exercise(initial_exercise, track=resolved)
-                else:
-                    self.set_track(resolved)
-            else:
+            if not resolved:
                 err(f"Track inconnu : '{initial_track}'.")
+            elif initial_exercise:
+                self.select_or_download_exercise(initial_exercise, track=resolved)
+            else:
+                self.set_track(resolved)
 
         try:
             while True:
+                local_tracks.cache_clear()  # le contenu du disque a pu changer entre deux commandes
                 try:
                     raw = input(self.prompt())
                 except KeyboardInterrupt:
